@@ -58,7 +58,7 @@ python3 mig_test.py test \
 
 Use `--mode concurrent` only after sequential tests pass. Each child receives exactly one `CUDA_VISIBLE_DEVICES=MIG-...` UUID and refuses to run if CUDA exposes anything other than one device. The native workload performs bounded FP16 tensor GEMM, checks finite results, records instance memory/throughput, and terminates automatically if its controller dies.
 
-Parent telemetry is written every 0.2–1.0 seconds. Testing stops at 75 °C, with less than 10 °C driver thermal margin, on a power-limit change, failed limit enforcement, thermal slowdown, hardware power braking, a stopped fan at elevated temperature, two sensor failures, logging failure, or workload failure.
+Parent telemetry is written every 0.2–1.0 seconds. Testing stops at 75 °C, with less than 10 °C driver thermal margin, on a power-limit change, failed limit enforcement, thermal slowdown, hardware power braking, a stopped fan at elevated temperature, the first sensor failure, logging failure, or workload failure. Sensor commands have a dedicated three-second timeout.
 
 ## Administrative maintenance boundary
 

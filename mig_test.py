@@ -10,7 +10,6 @@ import math
 import os
 import re
 import shutil
-import signal
 import subprocess
 import sys
 import threading
@@ -130,7 +129,7 @@ def sensor_row(uuid: str) -> dict[str, str]:
     rows = list(csv.reader(run_command([
         "nvidia-smi", f"--id={uuid}", f"--query-gpu={SENSOR_FIELDS}",
         "--format=csv,noheader,nounits",
-    ]).splitlines()))
+    ], timeout=3).splitlines()))
     if len(rows) != 1 or len(rows[0]) != len(SENSOR_COLUMNS):
         raise SafetyError("incomplete parent telemetry")
     return dict(zip(SENSOR_COLUMNS, (item.strip() for item in rows[0])))
@@ -166,17 +165,23 @@ def validate_sensor(row: dict[str, str], parent: ParentGPU, under_load: bool) ->
             raise HardwareGuardrailError("GPU is not idle")
 
 
-def list_mig_devices() -> list[MIGDevice]:
+def list_mig_devices(gpu_index: Optional[int] = None) -> list[MIGDevice]:
     devices = []
+    current_gpu: Optional[int] = None
+    gpu_pattern = re.compile(r"^GPU\s+(\d+):")
     pattern = re.compile(r"^\s*MIG\s+(.+?)\s+Device\s+(\d+):\s+\(UUID:\s+(MIG-[^)]+)\)")
     for line in run_command(["nvidia-smi", "-L"]).splitlines():
+        gpu_match = gpu_pattern.match(line)
+        if gpu_match:
+            current_gpu = int(gpu_match.group(1))
+            continue
         match = pattern.match(line)
-        if match:
+        if match and (gpu_index is None or current_gpu == gpu_index):
             devices.append(MIGDevice(match.group(1), int(match.group(2)), match.group(3)))
     return devices
 
 
-def compute_processes(uuid: str) -> list[dict[str, str]]:
+def compute_processes(uuid: str, mig_uuids: Sequence[str] = ()) -> list[dict[str, str]]:
     fields = ("gpu_uuid", "pid", "process_name", "used_memory")
     output = run_command([
         "nvidia-smi", f"--query-compute-apps={','.join(fields)}", "--format=csv,noheader,nounits"
@@ -184,11 +189,12 @@ def compute_processes(uuid: str) -> list[dict[str, str]]:
     if not output:
         return []
     result = []
+    selected_uuids = set(mig_uuids)
     for values in csv.reader(output.splitlines()):
         if len(values) != 4:
             raise SafetyError("ambiguous compute process inventory")
         row = dict(zip(fields, (item.strip() for item in values)))
-        if row["gpu_uuid"] == uuid or row["gpu_uuid"].startswith("MIG-"):
+        if row["gpu_uuid"] == uuid or row["gpu_uuid"] in selected_uuids:
             result.append(row)
     return result
 
@@ -202,7 +208,7 @@ def probe_report(gpu: int) -> dict[str, object]:
     parent = query_parent(gpu)
     sensors = sensor_row(parent.uuid)
     validate_sensor(sensors, parent, under_load=True)
-    mig_devices = list_mig_devices()
+    mig_devices = list_mig_devices(parent.index)
     persistent_mode_unverified = parent.mig_current.lower() not in {"enabled", "disabled"}
     readiness_blockers = []
     if persistent_mode_unverified:
@@ -219,7 +225,7 @@ def probe_report(gpu: int) -> dict[str, object]:
         readiness_blockers.append("parent power draw exceeds idle gate")
     if number(sensors["utilization.gpu"], "utilization.gpu") > MAX_IDLE_UTILIZATION:
         readiness_blockers.append("parent utilization exceeds idle gate")
-    processes = compute_processes(parent.uuid)
+    processes = compute_processes(parent.uuid, [item.uuid for item in mig_devices])
     if processes:
         readiness_blockers.append("active compute processes detected")
     return {
@@ -286,7 +292,6 @@ class Monitor(threading.Thread):
             with self.path.open("w", newline="", encoding="utf-8") as handle:
                 writer = csv.DictWriter(handle, fieldnames=SENSOR_COLUMNS)
                 writer.writeheader(); handle.flush()
-                failures = 0
                 power_excesses = 0
                 while not self.stop_event.is_set():
                     try:
@@ -300,11 +305,9 @@ class Monitor(threading.Thread):
                         else:
                             power_excesses = 0
                         writer.writerow(row); handle.flush()
-                        failures = 0; self.ready.set()
+                        self.ready.set()
                     except Exception as exc:
-                        failures += 1
-                        if isinstance(exc, HardwareGuardrailError) or failures >= 2:
-                            self.failure = str(exc); self.stop_event.set(); break
+                        self.failure = str(exc); self.stop_event.set(); break
                     self.stop_event.wait(self.interval)
         except Exception as exc:
             self.failure = f"telemetry logger failed: {exc}"; self.stop_event.set()
@@ -315,9 +318,44 @@ class Monitor(threading.Thread):
 def stop_process(process: subprocess.Popen[str]) -> None:
     if process.poll() is None:
         process.terminate()
-        try: process.wait(timeout=10)
+        try: process.wait(timeout=3)
         except subprocess.TimeoutExpired:
-            process.kill(); process.wait(timeout=5)
+            process.kill(); process.wait(timeout=2)
+
+
+def workload_environment(uuid: str) -> dict[str, str]:
+    environment = os.environ.copy()
+    environment["CUDA_VISIBLE_DEVICES"] = uuid
+    return environment
+
+
+def validate_workload_result(path: Path) -> dict[str, object]:
+    try:
+        result = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as exc:
+        raise SafetyError(f"invalid MIG workload result: {exc}") from exc
+    required = ("device_name", "visible_device_count", "total_memory_bytes", "iterations",
+                "elapsed_seconds", "tflops", "checksum", "finite")
+    if not isinstance(result, dict) or any(field not in result for field in required):
+        raise SafetyError("MIG workload result is missing required fields")
+    if not isinstance(result["device_name"], str) or not result["device_name"].strip():
+        raise SafetyError("MIG workload result has no device identity")
+    integer_fields = [result[field] for field in
+                      ("visible_device_count", "total_memory_bytes", "iterations")]
+    measurements = [result[field] for field in ("elapsed_seconds", "tflops", "checksum")]
+    if (any(not isinstance(value, int) or isinstance(value, bool) for value in integer_fields)
+            or any(not isinstance(value, (int, float)) or isinstance(value, bool)
+                   for value in measurements)):
+        raise SafetyError("MIG workload result contains non-numeric measurements")
+    if result["visible_device_count"] != 1:
+        raise SafetyError("MIG workload did not see exactly one CUDA device")
+    numeric = [*(float(value) for value in integer_fields[1:]),
+               *(float(value) for value in measurements)]
+    if not all(math.isfinite(value) for value in numeric) or any(value <= 0 for value in numeric[:4]):
+        raise SafetyError("MIG workload result contains invalid measurements")
+    if result["finite"] is not True:
+        raise SafetyError("MIG workload result failed its finite-value check")
+    return result
 
 
 def require_test_preflight(parent: ParentGPU, devices: Sequence[MIGDevice]) -> None:
@@ -331,7 +369,7 @@ def require_test_preflight(parent: ParentGPU, devices: Sequence[MIGDevice]) -> N
         raise SafetyError("duplicate MIG UUIDs in device inventory")
     if parent.power_limit_w > parent.default_limit_w * 0.90 + 1:
         raise SafetyError("parent power limit must be at most 90% of factory rating")
-    if compute_processes(parent.uuid):
+    if compute_processes(parent.uuid, [item.uuid for item in devices]):
         raise SafetyError("existing compute processes make the GPU non-exclusive")
     for _ in range(3):
         validate_sensor(sensor_row(parent.uuid), parent, under_load=False)
@@ -342,7 +380,7 @@ def run_tests(args: argparse.Namespace) -> Path:
     if hasattr(os, "geteuid") and os.geteuid() == 0:
         raise SafetyError("workload qualification must run unprivileged")
     parent = query_parent(args.gpu)
-    devices = list_mig_devices()
+    devices = list_mig_devices(parent.index)
     require_test_preflight(parent, devices)
     binary = Path(__file__).parent / "workloads" / "mig_smoke"
     if not binary.is_file() or not os.access(binary, os.X_OK):
@@ -360,40 +398,52 @@ def run_tests(args: argparse.Namespace) -> Path:
     (run_dir / "manifest.json").write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
     stop = threading.Event(); monitor = Monitor(parent, run_dir / "telemetry.csv", stop, args.sample_interval)
     processes: list[subprocess.Popen[str]] = []
+    handles = []
+    result_paths: list[Path] = []
     try:
         monitor.start()
         if not monitor.ready.wait(20) or monitor.failure:
             raise SafetyError(monitor.failure or "telemetry did not start")
-        if compute_processes(parent.uuid):
+        if compute_processes(parent.uuid, [item.uuid for item in devices]):
             raise SafetyError("GPU acquired by another compute process before workload launch")
         for position, device in enumerate(devices):
-            env = os.environ.copy(); env["CUDA_VISIBLE_DEVICES"] = device.uuid
+            env = workload_environment(device.uuid)
             point = run_dir / f"instance-{position}"
             point.mkdir(exist_ok=False)
             stdout = (point / "stdout.log").open("w", encoding="utf-8")
             stderr = (point / "stderr.log").open("w", encoding="utf-8")
+            handles.extend((stdout, stderr))
+            result_path = point / "result.json"
+            result_paths.append(result_path)
             process = subprocess.Popen([
                 str(binary), "--duration", str(args.duration), "--matrix-size", str(args.matrix_size),
-                "--output", str(point / "result.json")
+                "--output", str(result_path)
             ], stdout=stdout, stderr=stderr, text=True, env=env, start_new_session=True)
-            process._mig_handles = (stdout, stderr)  # type: ignore[attr-defined]
             processes.append(process)
             if args.mode == "sequential":
                 while process.poll() is None and not stop.wait(0.25): pass
                 if stop.is_set(): stop_process(process)
                 if process.wait() != 0: raise SafetyError(f"MIG workload {position} failed")
+                validate_workload_result(result_path)
         if args.mode == "concurrent":
             while any(item.poll() is None for item in processes) and not stop.wait(0.25): pass
             if stop.is_set():
                 for item in processes: stop_process(item)
             if any(item.wait() != 0 for item in processes): raise SafetyError("concurrent MIG workload failed")
+            for result_path in result_paths:
+                validate_workload_result(result_path)
         if monitor.failure: raise SafetyError(monitor.failure)
     finally:
         stop.set()
         for process in processes:
             stop_process(process)
-            for handle in getattr(process, "_mig_handles", ()): handle.close()
+        for handle in handles:
+            handle.close()
         if monitor.ident is not None: monitor.join(timeout=10)
+    if monitor.is_alive():
+        raise SafetyError("telemetry monitor did not stop")
+    if monitor.failure:
+        raise SafetyError(monitor.failure)
     return run_dir
 
 
