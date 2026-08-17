@@ -1,5 +1,7 @@
 from pathlib import Path
 import math
+import threading
+import tempfile
 import unittest
 from unittest import mock
 
@@ -63,6 +65,23 @@ class MIGSafetyTests(unittest.TestCase):
         self.assertEqual([item.profile for item in devices], ["1g.24gb", "2g.48gb"])
         self.assertEqual(devices[0].uuid, "MIG-abcd")
 
+    def test_mig_inventory_is_scoped_to_selected_parent(self):
+        listing = """GPU 0: First (UUID: GPU-zero)
+  MIG 1g.24gb Device 0: (UUID: MIG-zero)
+GPU 1: Second (UUID: GPU-one)
+  MIG 2g.48gb Device 0: (UUID: MIG-one)"""
+        with mock.patch.object(mig, "run_command", return_value=listing):
+            devices = mig.list_mig_devices(1)
+        self.assertEqual([item.uuid for item in devices], ["MIG-one"])
+
+    def test_compute_processes_are_scoped_to_selected_parent(self):
+        output = """GPU-other, 10, other-parent, 10
+MIG-other, 11, other-mig, 10
+MIG-selected, 12, selected-mig, 10"""
+        with mock.patch.object(mig, "run_command", return_value=output):
+            processes = mig.compute_processes("GPU-selected", ["MIG-selected"])
+        self.assertEqual([item["pid"] for item in processes], ["12"])
+
     def test_sensor_rejects_identity_change(self):
         with self.assertRaisesRegex(mig.SafetyError, "identity changed"):
             mig.validate_sensor(self.sensor(uuid="GPU-other"), self.parent, under_load=True)
@@ -90,6 +109,58 @@ class MIGSafetyTests(unittest.TestCase):
         disabled = mig.ParentGPU(**{**self.parent.__dict__, "mig_current": "Disabled"})
         with self.assertRaisesRegex(mig.SafetyError, "will not enable"):
             mig.require_test_preflight(disabled, [])
+
+    def test_preflight_rejects_duplicate_mig_uuids(self):
+        devices = [mig.MIGDevice("1g.24gb", 0, "MIG-same"),
+                   mig.MIGDevice("1g.24gb", 1, "MIG-same")]
+        with self.assertRaisesRegex(mig.SafetyError, "duplicate MIG UUIDs"):
+            mig.require_test_preflight(self.parent, devices)
+
+    def test_successful_preflight_checks_three_idle_samples(self):
+        device = mig.MIGDevice("1g.24gb", 0, "MIG-one")
+        with mock.patch.object(mig, "compute_processes", return_value=[]), \
+             mock.patch.object(mig, "sensor_row", return_value=self.sensor()) as reader, \
+             mock.patch.object(mig.time, "sleep"):
+            mig.require_test_preflight(self.parent, [device])
+        self.assertEqual(reader.call_count, 3)
+
+    def test_monitor_stops_on_first_sensor_failure(self):
+        with tempfile.TemporaryDirectory() as directory:
+            stop = threading.Event()
+            monitor = mig.Monitor(self.parent, Path(directory) / "telemetry.csv", stop, 0.01)
+            with mock.patch.object(mig, "sensor_row", side_effect=mig.SafetyError("offline")) as reader:
+                monitor.start(); monitor.join(timeout=1)
+            self.assertTrue(stop.is_set())
+            self.assertEqual(monitor.failure, "offline")
+            self.assertEqual(reader.call_count, 1)
+
+    def test_workload_environment_pins_mig_uuid(self):
+        with mock.patch.dict(mig.os.environ, {"CUDA_VISIBLE_DEVICES": "MIG-wrong"}):
+            environment = mig.workload_environment("MIG-selected")
+        self.assertEqual(environment["CUDA_VISIBLE_DEVICES"], "MIG-selected")
+
+    def test_workload_result_requires_isolation_and_finite_measurements(self):
+        valid = {"device_name": self.parent.name, "visible_device_count": 1,
+                 "total_memory_bytes": 1024, "iterations": 10, "elapsed_seconds": 1,
+                 "tflops": 2, "checksum": 0.5, "finite": True}
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "result.json"
+            path.write_text(__import__("json").dumps(valid), encoding="utf-8")
+            self.assertEqual(mig.validate_workload_result(path)["visible_device_count"], 1)
+            valid["visible_device_count"] = 2
+            path.write_text(__import__("json").dumps(valid), encoding="utf-8")
+            with self.assertRaisesRegex(mig.SafetyError, "exactly one"):
+                mig.validate_workload_result(path)
+            valid["visible_device_count"] = True
+            path.write_text(__import__("json").dumps(valid), encoding="utf-8")
+            with self.assertRaisesRegex(mig.SafetyError, "non-numeric measurements"):
+                mig.validate_workload_result(path)
+
+    def test_workload_runner_refuses_root(self):
+        args = type("Args", (), {})()
+        with mock.patch.object(mig.os, "geteuid", return_value=0), \
+             self.assertRaisesRegex(mig.SafetyError, "unprivileged"):
+            mig.run_tests(args)
 
     def test_version_comparison(self):
         self.assertGreaterEqual(mig.version_tuple("610.57.04"), mig.version_tuple("575.51.03"))
